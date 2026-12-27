@@ -1,0 +1,19 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+*.log
+
+# Python
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+
+# datasets, trained models and MLflow runs
+training/data/
+training/models/
+mlruns/
+mlflow.db
