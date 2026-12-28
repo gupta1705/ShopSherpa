@@ -6,6 +6,7 @@
 # Node
 node_modules/
 *.log
+api/src/generated/
 
 # Python
 .venv/

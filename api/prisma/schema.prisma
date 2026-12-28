@@ -1,0 +1,767 @@
+// ShopSherpa database, from PRD section 11 (figure 12).
+// Money is always whole paise. Rules Prisma can't express (CHECKs, a partial
+// unique index) are at the end of the first migration.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  importFileExtension = "ts"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------- Organizations and people ----------
+
+enum OrganizationStatus {
+  active
+  suspended
+  closed
+}
+
+enum UserStatus {
+  invited
+  active
+  disabled
+}
+
+enum Role {
+  consumer
+  merchant_owner
+  catalogue_manager
+  business_requester
+  purchase_approver
+  supplier
+  platform_operator
+}
+
+/// The tenant. A consumer gets an organization of their own.
+model Organization {
+  id        String             @id @default(uuid()) @db.Uuid
+  name      String
+  timezone  String             @default("Asia/Kolkata")
+  settings  Json               @default("{}")
+  status    OrganizationStatus @default(active)
+  version   Int                @default(1)
+  createdAt DateTime           @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime           @updatedAt @map("updated_at") @db.Timestamptz
+
+  users           AppUser[]
+  merchant        Merchant?
+  rfqs            Rfq[]
+  auditEvents     AuditEvent[]
+  idempotencyKeys IdempotencyKey[]
+
+  @@map("organization")
+}
+
+model AppUser {
+  id             String     @id @default(uuid()) @db.Uuid
+  organizationId String     @map("organization_id") @db.Uuid
+  /// Unique everywhere, not per organization: login sends only an email.
+  email          String     @unique @db.Citext
+  fullName       String     @map("full_name")
+  passwordHash   String     @map("password_hash")
+  roles          Role[]
+  status         UserStatus @default(active)
+  version        Int        @default(1)
+  createdAt      DateTime   @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime   @updatedAt @map("updated_at") @db.Timestamptz
+
+  organization  Organization    @relation(fields: [organizationId], references: [id])
+  agentProfiles AgentProfile[]
+  quotes        Quote[]
+  approvals     Approval[]
+  orders        CustomerOrder[]
+  poRequests    PurchaseOrder[] @relation("PurchaseRequester")
+  poApprovals   PurchaseOrder[] @relation("PurchaseApprover")
+
+  @@index([organizationId])
+  @@map("app_user")
+}
+
+/// History. The application only ever inserts here.
+model AuditEvent {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  occurredAt     DateTime @default(now()) @map("occurred_at") @db.Timestamptz
+  /// User or agent profile. Empty means a system job.
+  actorId        String?  @map("actor_id") @db.Uuid
+  action         String
+  objectType     String   @map("object_type")
+  objectId       String   @map("object_id") @db.Uuid
+  before         Json?
+  after          Json?
+  requestId      String?  @map("request_id")
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+
+  @@index([organizationId, occurredAt])
+  @@index([objectType, objectId])
+  @@map("audit_event")
+}
+
+/// Remembers the first answer to a request, so a retry has no second effect.
+model IdempotencyKey {
+  organizationId String   @map("organization_id") @db.Uuid
+  key            String
+  requestHash    String   @map("request_hash")
+  response       Json?
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+
+  @@id([organizationId, key])
+  @@map("idempotency_key")
+}
+
+// ---------- Merchants ----------
+
+enum MerchantStatus {
+  registered
+  details_complete
+  under_review
+  active
+  paused
+  closed
+}
+
+model Merchant {
+  id             String         @id @default(uuid()) @db.Uuid
+  organizationId String         @unique @map("organization_id") @db.Uuid
+  legalName      String         @map("legal_name")
+  tradeName      String         @map("trade_name")
+  gstin          String?        @unique
+  pinCode        String         @map("pin_code")
+  returnDays     Int            @default(7) @map("return_days")
+  returnRule     String         @map("return_rule")
+  /// 0 to 100. Empty means "New seller" (fewer than 20 orders).
+  reliability    Int?
+  status         MerchantStatus @default(registered)
+  version        Int            @default(1)
+  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime       @updatedAt @map("updated_at") @db.Timestamptz
+
+  organization   Organization    @relation(fields: [organizationId], references: [id])
+  deliveryRules  DeliveryRule[]
+  offers         Offer[]
+  feeds          Feed[]
+  orders         CustomerOrder[]
+  supplierQuotes SupplierQuote[]
+
+  @@map("merchant")
+}
+
+model DeliveryRule {
+  id            String  @id @default(uuid()) @db.Uuid
+  merchantId    String  @map("merchant_id") @db.Uuid
+  pinFrom       String  @map("pin_from")
+  pinTo         String  @map("pin_to")
+  days          Int
+  chargePaise   BigInt  @map("charge_paise")
+  /// Orders from this amount are delivered free. Empty means never free.
+  freeFromPaise BigInt? @map("free_from_paise")
+
+  merchant Merchant @relation(fields: [merchantId], references: [id])
+
+  @@index([merchantId])
+  @@map("delivery_rule")
+}
+
+// ---------- Catalogue (shared by all merchants) ----------
+
+enum AttributeSource {
+  feed
+  merchant
+  operator
+  suggestion
+}
+
+enum AttributeStatus {
+  suggested
+  confirmed
+}
+
+model Category {
+  id       String  @id @default(uuid()) @db.Uuid
+  /// For example mixer_grinder. Used in search filters.
+  slug     String  @unique
+  name     String
+  parentId String? @map("parent_id") @db.Uuid
+
+  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children Category[] @relation("CategoryTree")
+  products Product[]
+
+  @@map("category")
+}
+
+/// What the thing is. No price and no stock: those belong to an offer.
+model Product {
+  id              String   @id @default(uuid()) @db.Uuid
+  categoryId      String   @map("category_id") @db.Uuid
+  title           String
+  description     String?
+  brand           String
+  model           String
+  gtin            String?
+  countryOfOrigin String   @default("India") @map("country_of_origin")
+  version         Int      @default(1)
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  category   Category           @relation(fields: [categoryId], references: [id])
+  attributes ProductAttribute[]
+  variants   Variant[]
+
+  @@index([categoryId])
+  @@index([gtin])
+  @@map("product")
+}
+
+model ProductAttribute {
+  id        String          @id @default(uuid()) @db.Uuid
+  productId String          @map("product_id") @db.Uuid
+  /// For example power_w.
+  name      String
+  /// JSON, so 750 stays a number and "steel" stays text.
+  value     Json
+  unit      String?
+  source    AttributeSource
+  status    AttributeStatus
+
+  product Product @relation(fields: [productId], references: [id])
+
+  @@unique([productId, name])
+  @@map("product_attribute")
+}
+
+/// One version of a product, such as "Red 3 jar".
+model Variant {
+  id        String @id @default(uuid()) @db.Uuid
+  productId String @map("product_id") @db.Uuid
+  name      String
+
+  product Product @relation(fields: [productId], references: [id])
+  offers  Offer[]
+
+  @@unique([productId, name])
+  @@map("variant")
+}
+
+enum OfferStatus {
+  draft
+  active
+  hidden
+  paused
+}
+
+/// One seller's price and stock for one variant.
+model Offer {
+  id         String      @id @default(uuid()) @db.Uuid
+  merchantId String      @map("merchant_id") @db.Uuid
+  variantId  String      @map("variant_id") @db.Uuid
+  sku        String
+  pricePaise BigInt      @map("price_paise")
+  mrpPaise   BigInt      @map("mrp_paise")
+  stock      Int
+  /// When the stock figure was true, not when we saved it.
+  stockAsOf  DateTime    @map("stock_as_of") @db.Timestamptz
+  moq        Int         @default(1)
+  status     OfferStatus @default(draft)
+  version    Int         @default(1)
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt  DateTime    @updatedAt @map("updated_at") @db.Timestamptz
+
+  merchant     Merchant           @relation(fields: [merchantId], references: [id])
+  variant      Variant            @relation(fields: [variantId], references: [id])
+  priceSteps   PriceStep[]
+  quotes       Quote[]
+  reservations StockReservation[]
+
+  @@unique([merchantId, sku])
+  @@index([variantId, status, pricePaise])
+  @@index([stockAsOf])
+  @@map("offer")
+}
+
+/// A lower price from a larger quantity.
+model PriceStep {
+  id          String @id @default(uuid()) @db.Uuid
+  offerId     String @map("offer_id") @db.Uuid
+  minQuantity Int    @map("min_quantity")
+  pricePaise  BigInt @map("price_paise")
+
+  offer Offer @relation(fields: [offerId], references: [id])
+
+  @@unique([offerId, minQuantity])
+  @@map("price_step")
+}
+
+// ---------- Product feeds ----------
+
+enum FeedKind {
+  full
+  changes
+}
+
+enum FeedRunMode {
+  test
+  live
+}
+
+enum FeedRunStatus {
+  running
+  done
+  stopped
+  failed
+}
+
+model Feed {
+  id         String   @id @default(uuid()) @db.Uuid
+  merchantId String   @map("merchant_id") @db.Uuid
+  name       String
+  /// Their column names to ours.
+  mapping    Json     @default("{}")
+  version    Int      @default(1)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  merchant Merchant  @relation(fields: [merchantId], references: [id])
+  runs     FeedRun[]
+
+  @@unique([merchantId, name])
+  @@map("feed")
+}
+
+model FeedRun {
+  id           String        @id @default(uuid()) @db.Uuid
+  feedId       String        @map("feed_id") @db.Uuid
+  fileSha256   String        @map("file_sha256")
+  kind         FeedKind
+  mode         FeedRunMode
+  status       FeedRunStatus @default(running)
+  rowsTotal    Int           @default(0) @map("rows_total")
+  rowsChanged  Int           @default(0) @map("rows_changed")
+  rowsRejected Int           @default(0) @map("rows_rejected")
+  startedAt    DateTime      @default(now()) @map("started_at") @db.Timestamptz
+  finishedAt   DateTime?     @map("finished_at") @db.Timestamptz
+
+  feed      Feed           @relation(fields: [feedId], references: [id])
+  rowErrors FeedRowError[]
+
+  @@index([feedId, startedAt])
+  @@index([fileSha256])
+  @@map("feed_run")
+}
+
+model FeedRowError {
+  id        String  @id @default(uuid()) @db.Uuid
+  feedRunId String  @map("feed_run_id") @db.Uuid
+  rowNumber Int     @map("row_number")
+  sku       String?
+  field     String
+  reason    String
+  rawRow    Json    @map("raw_row")
+
+  feedRun FeedRun @relation(fields: [feedRunId], references: [id])
+
+  @@index([feedRunId])
+  @@map("feed_row_error")
+}
+
+// ---------- Quote, approval, order ----------
+
+enum QuoteStatus {
+  quoted
+  approved
+  payment_pending
+  paid
+  ordered
+  expired
+  failed
+  cancelled
+}
+
+enum ApprovalStatus {
+  requested
+  approved
+  declined
+  cancelled
+}
+
+enum PaymentStatus {
+  succeeded
+  failed
+}
+
+enum OrderStatus {
+  ordered
+  accepted
+  packed
+  shipped
+  delivered
+  cancelled
+}
+
+/// A price held for 15 minutes.
+model Quote {
+  id              String      @id @default(uuid()) @db.Uuid
+  buyerId         String      @map("buyer_id") @db.Uuid
+  /// Set when an agent prepared the quote.
+  agentProfileId  String?     @map("agent_profile_id") @db.Uuid
+  offerId         String      @map("offer_id") @db.Uuid
+  quantity        Int
+  deliverTo       String      @map("deliver_to")
+  arrivesOn       DateTime    @map("arrives_on") @db.Date
+  /// Item, delivery and other price parts.
+  lines           Json
+  totalPaise      BigInt      @map("total_paise")
+  /// Fingerprint of what the buyer saw. Any change gives a new one.
+  contentHash     String      @map("content_hash")
+  status          QuoteStatus @default(quoted)
+  expiresAt       DateTime    @map("expires_at") @db.Timestamptz
+  replacesQuoteId String?     @map("replaces_quote_id") @db.Uuid
+  version         Int         @default(1)
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime    @updatedAt @map("updated_at") @db.Timestamptz
+
+  buyer         AppUser            @relation(fields: [buyerId], references: [id])
+  agentProfile  AgentProfile?      @relation(fields: [agentProfileId], references: [id])
+  offer         Offer              @relation(fields: [offerId], references: [id])
+  replaces      Quote?             @relation("QuoteHistory", fields: [replacesQuoteId], references: [id])
+  replacedBy    Quote[]            @relation("QuoteHistory")
+  reservations  StockReservation[]
+  approval      Approval?
+  order         CustomerOrder?
+  paymentEvents PaymentEvent[]
+  agentSpend    AgentSpend?
+
+  @@index([buyerId])
+  @@index([agentProfileId])
+  @@index([offerId])
+  @@index([expiresAt])
+  @@map("quote")
+}
+
+/// Pieces held for one quote. Active until it expires or is released.
+model StockReservation {
+  id         String    @id @default(uuid()) @db.Uuid
+  offerId    String    @map("offer_id") @db.Uuid
+  quoteId    String    @map("quote_id") @db.Uuid
+  quantity   Int
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz
+  releasedAt DateTime? @map("released_at") @db.Timestamptz
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  offer Offer @relation(fields: [offerId], references: [id])
+  quote Quote @relation(fields: [quoteId], references: [id])
+
+  @@index([offerId, expiresAt])
+  @@index([quoteId])
+  @@map("stock_reservation")
+}
+
+/// The buyer's answer. Only a person can create a decision.
+model Approval {
+  id          String         @id @default(uuid()) @db.Uuid
+  quoteId     String         @unique @map("quote_id") @db.Uuid
+  status      ApprovalStatus @default(requested)
+  decidedById String?        @map("decided_by_id") @db.Uuid
+  totalPaise  BigInt         @map("total_paise")
+  /// Copy of what the buyer was shown.
+  snapshot    Json
+  requestedAt DateTime       @default(now()) @map("requested_at") @db.Timestamptz
+  decidedAt   DateTime?      @map("decided_at") @db.Timestamptz
+
+  quote     Quote    @relation(fields: [quoteId], references: [id])
+  decidedBy AppUser? @relation(fields: [decidedById], references: [id])
+
+  @@map("approval")
+}
+
+model CustomerOrder {
+  id         String      @id @default(uuid()) @db.Uuid
+  orderNo    String      @unique @map("order_no")
+  /// Unique: one quote can become only one order.
+  quoteId    String      @unique @map("quote_id") @db.Uuid
+  buyerId    String      @map("buyer_id") @db.Uuid
+  merchantId String      @map("merchant_id") @db.Uuid
+  /// Title, facts and rules as they were on the day of purchase.
+  snapshot   Json
+  totalPaise BigInt      @map("total_paise")
+  status     OrderStatus @default(ordered)
+  version    Int         @default(1)
+  createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt  DateTime    @updatedAt @map("updated_at") @db.Timestamptz
+
+  quote          Quote           @relation(fields: [quoteId], references: [id])
+  buyer          AppUser         @relation(fields: [buyerId], references: [id])
+  merchant       Merchant        @relation(fields: [merchantId], references: [id])
+  paymentEvents  PaymentEvent[]
+  shipments      Shipment[]
+  returnRequests ReturnRequest[]
+
+  @@index([buyerId])
+  @@index([merchantId])
+  @@map("customer_order")
+}
+
+model PaymentEvent {
+  id              String        @id @default(uuid()) @db.Uuid
+  /// Unique: the same message twice has one effect.
+  providerEventId String        @unique @map("provider_event_id")
+  quoteId         String        @map("quote_id") @db.Uuid
+  /// Empty when no order was made, for example on a wrong amount.
+  orderId         String?       @map("order_id") @db.Uuid
+  status          PaymentStatus
+  amountPaise     BigInt        @map("amount_paise")
+  receivedAt      DateTime      @default(now()) @map("received_at") @db.Timestamptz
+
+  quote Quote          @relation(fields: [quoteId], references: [id])
+  order CustomerOrder? @relation(fields: [orderId], references: [id])
+
+  @@index([quoteId])
+  @@index([orderId])
+  @@map("payment_event")
+}
+
+model Shipment {
+  id             String    @id @default(uuid()) @db.Uuid
+  orderId        String    @map("order_id") @db.Uuid
+  trackingNumber String?   @map("tracking_number")
+  shippedAt      DateTime? @map("shipped_at") @db.Timestamptz
+  deliveredAt    DateTime? @map("delivered_at") @db.Timestamptz
+
+  order CustomerOrder @relation(fields: [orderId], references: [id])
+
+  @@index([orderId])
+  @@map("shipment")
+}
+
+enum ReturnSolution {
+  replace
+  refund
+  repair
+}
+
+enum ReturnStatus {
+  requested
+  approved
+  rejected
+  closed
+}
+
+model ReturnRequest {
+  id        String         @id @default(uuid()) @db.Uuid
+  orderId   String         @map("order_id") @db.Uuid
+  reason    String
+  solution  ReturnSolution
+  status    ReturnStatus   @default(requested)
+  createdAt DateTime       @default(now()) @map("created_at") @db.Timestamptz
+
+  order CustomerOrder @relation(fields: [orderId], references: [id])
+
+  @@index([orderId])
+  @@map("return_request")
+}
+
+// ---------- Agents ----------
+
+enum AgentAppStatus {
+  pending
+  approved
+  stopped
+}
+
+enum ApprovalMode {
+  every
+  above_amount
+}
+
+enum CallDecision {
+  allowed
+  refused
+}
+
+enum SpendState {
+  open
+  spent
+  released
+}
+
+/// The program, for example Mitra.
+model AgentApp {
+  id           String         @id @default(uuid()) @db.Uuid
+  name         String         @unique
+  developer    String
+  contactEmail String         @map("contact_email")
+  status       AgentAppStatus @default(pending)
+  createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz
+
+  profiles AgentProfile[]
+
+  @@map("agent_app")
+}
+
+/// What one buyer allows one agent to do.
+model AgentProfile {
+  id            String       @id @default(uuid()) @db.Uuid
+  userId        String       @map("user_id") @db.Uuid
+  agentAppId    String       @map("agent_app_id") @db.Uuid
+  /// For example catalogue.read, quote.create, order.request.
+  scopes        String[]
+  categoryIds   String[]     @map("category_ids") @db.Uuid
+  perOrderPaise BigInt       @map("per_order_paise")
+  monthlyPaise  BigInt       @map("monthly_paise")
+  approvalMode  ApprovalMode @default(every) @map("approval_mode")
+  expiresAt     DateTime     @map("expires_at") @db.Timestamptz
+  revokedAt     DateTime?    @map("revoked_at") @db.Timestamptz
+  version       Int          @default(1)
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime     @updatedAt @map("updated_at") @db.Timestamptz
+
+  user     AppUser      @relation(fields: [userId], references: [id])
+  agentApp AgentApp     @relation(fields: [agentAppId], references: [id])
+  calls    AgentCall[]
+  spend    AgentSpend[]
+  quotes   Quote[]
+
+  @@index([userId])
+  @@map("agent_profile")
+}
+
+model AgentCall {
+  id             String       @id @default(uuid()) @db.Uuid
+  agentProfileId String       @map("agent_profile_id") @db.Uuid
+  tool           String
+  arguments      Json
+  decision       CallDecision
+  reason         String?
+  durationMs     Int          @map("duration_ms")
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz
+
+  agentProfile AgentProfile @relation(fields: [agentProfileId], references: [id])
+
+  @@index([agentProfileId, createdAt(sort: Desc)])
+  @@map("agent_call")
+}
+
+/// One row per request. The month's total is added up from these rows.
+model AgentSpend {
+  id             String     @id @default(uuid()) @db.Uuid
+  agentProfileId String     @map("agent_profile_id") @db.Uuid
+  quoteId        String     @unique @map("quote_id") @db.Uuid
+  amountPaise    BigInt     @map("amount_paise")
+  state          SpendState @default(open)
+  createdAt      DateTime   @default(now()) @map("created_at") @db.Timestamptz
+
+  agentProfile AgentProfile @relation(fields: [agentProfileId], references: [id])
+  quote        Quote        @relation(fields: [quoteId], references: [id])
+
+  @@index([agentProfileId, createdAt])
+  @@map("agent_spend")
+}
+
+// ---------- Business orders ----------
+
+enum RfqStatus {
+  draft
+  sent
+  comparing
+  waiting_for_approval
+  awarded
+  cancelled
+}
+
+enum PurchaseOrderStatus {
+  waiting_for_approval
+  sent
+  partly_received
+  received
+  cancelled
+}
+
+model Rfq {
+  id                String    @id @default(uuid()) @db.Uuid
+  organizationId    String    @map("organization_id") @db.Uuid
+  rfqNo             String    @unique @map("rfq_no")
+  specification     Json
+  quantity          Int
+  unit              String
+  requiredBy        DateTime  @map("required_by") @db.Date
+  answerBy          DateTime  @map("answer_by") @db.Timestamptz
+  weightPrice       Int       @map("weight_price")
+  weightSpeed       Int       @map("weight_speed")
+  weightReliability Int       @map("weight_reliability")
+  status            RfqStatus @default(draft)
+  version           Int       @default(1)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  organization   Organization    @relation(fields: [organizationId], references: [id])
+  supplierQuotes SupplierQuote[]
+  purchaseOrder  PurchaseOrder?
+
+  @@index([organizationId])
+  @@map("rfq")
+}
+
+/// Prices are without GST and stay hidden until the RFQ's deadline.
+model SupplierQuote {
+  id             String   @id @default(uuid()) @db.Uuid
+  rfqId          String   @map("rfq_id") @db.Uuid
+  merchantId     String   @map("merchant_id") @db.Uuid
+  versionNo      Int      @default(1) @map("version_no")
+  unitPricePaise BigInt   @map("unit_price_paise")
+  freightPaise   BigInt   @map("freight_paise")
+  deliveryDays   Int      @map("delivery_days")
+  validUntil     DateTime @map("valid_until") @db.Date
+  submittedAt    DateTime @default(now()) @map("submitted_at") @db.Timestamptz
+  isLate         Boolean  @default(false) @map("is_late")
+
+  rfq           Rfq            @relation(fields: [rfqId], references: [id])
+  merchant      Merchant       @relation(fields: [merchantId], references: [id])
+  purchaseOrder PurchaseOrder?
+
+  @@unique([rfqId, merchantId, versionNo])
+  @@map("supplier_quote")
+}
+
+model PurchaseOrder {
+  id              String              @id @default(uuid()) @db.Uuid
+  poNo            String              @unique @map("po_no")
+  rfqId           String              @unique @map("rfq_id") @db.Uuid
+  supplierQuoteId String              @unique @map("supplier_quote_id") @db.Uuid
+  /// Why this supplier was chosen.
+  reason          String
+  totalPaise      BigInt              @map("total_paise")
+  requestedById   String              @map("requested_by_id") @db.Uuid
+  approvedById    String?             @map("approved_by_id") @db.Uuid
+  status          PurchaseOrderStatus @default(waiting_for_approval)
+  version         Int                 @default(1)
+  createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime            @updatedAt @map("updated_at") @db.Timestamptz
+
+  rfq           Rfq            @relation(fields: [rfqId], references: [id])
+  supplierQuote SupplierQuote  @relation(fields: [supplierQuoteId], references: [id])
+  requestedBy   AppUser        @relation("PurchaseRequester", fields: [requestedById], references: [id])
+  approvedBy    AppUser?       @relation("PurchaseApprover", fields: [approvedById], references: [id])
+  goodsReceipts GoodsReceipt[]
+
+  @@map("purchase_order")
+}
+
+model GoodsReceipt {
+  id              String   @id @default(uuid()) @db.Uuid
+  purchaseOrderId String   @map("purchase_order_id") @db.Uuid
+  accepted        Int
+  rejected        Int      @default(0)
+  receivedAt      DateTime @default(now()) @map("received_at") @db.Timestamptz
+
+  purchaseOrder PurchaseOrder @relation(fields: [purchaseOrderId], references: [id])
+
+  @@index([purchaseOrderId])
+  @@map("goods_receipt")
+}
